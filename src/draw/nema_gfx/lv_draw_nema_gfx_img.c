@@ -96,7 +96,8 @@ static void _draw_nema_gfx_img(lv_draw_task_t * t, const lv_draw_image_dsc_t * d
     /*A premultiplied source, such as a layer, already carries its alpha in the color: it is not premultiplied
      *again, SIMPLE (normal blending and the fallback of the unsupported blend modes) becomes SRC_OVER, and an
      *opacity scales its color as well as its alpha*/
-    bool premultiplied = src_cf == LV_COLOR_FORMAT_ARGB8888_PREMULTIPLIED;
+    bool premultiplied = src_cf == LV_COLOR_FORMAT_ARGB8888_PREMULTIPLIED ||
+                         lv_draw_buf_has_flag(decoded, LV_IMAGE_FLAGS_PREMULTIPLIED);
     if(premultiplied) {
         if(blending_mode == NEMA_BL_SIMPLE) blending_mode = NEMA_BL_SRC_OVER;
         else blending_mode &= ~NEMA_BLOP_SRC_PREMULT;

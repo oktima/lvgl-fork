@@ -89,18 +89,36 @@ static void _draw_nema_gfx_img(lv_draw_task_t * t, const lv_draw_image_dsc_t * d
 
     const void * src_buf = decoded->data;
 
-    uint32_t blending_mode = lv_nemagfx_blending_mode(dsc->blend_mode);
-
     lv_color_format_t src_cf = header->cf;
 
-    /*A premultiplied source, such as a layer, already carries its alpha in the color: it is not premultiplied
-     *again, SIMPLE (normal blending and the fallback of the unsupported blend modes) becomes SRC_OVER, and an
-     *opacity scales its color as well as its alpha*/
+    bool alpha_only = src_cf == LV_COLOR_FORMAT_A1 || src_cf == LV_COLOR_FORMAT_A2 ||
+                      src_cf == LV_COLOR_FORMAT_A4 || src_cf == LV_COLOR_FORMAT_A8;
+
+    uint32_t blending_mode = lv_nemagfx_blending_mode(dsc->blend_mode);
+
+    /*The bitmap mask is applied by the stencil of the blit*/
+    bool stencil = !has_transform && masked && !recolor &&
+                   (dsc->bitmap_mask_src->header.cf == LV_COLOR_FORMAT_A8 ||
+                    dsc->bitmap_mask_src->header.cf == LV_COLOR_FORMAT_L8);
+
+    /*A premultiplied source, such as a layer, already carries its alpha in the color: it is composed without
+     *premultiplying it again, and an opacity scales its color as well as its alpha*/
     bool premultiplied = src_cf == LV_COLOR_FORMAT_ARGB8888_PREMULTIPLIED ||
                          lv_draw_buf_has_flag(decoded, LV_IMAGE_FLAGS_PREMULTIPLIED);
+    /*NEMA_BLOP_SRC_PREMULT premultiplies by the alpha of the texel before NEMA_BLOP_MODULATE_A scales it by the
+     *opacity and before the stencil scales it by the mask, and NEMA_BLOP_RECOLOR overrides it: a straight image
+     *drawn with an opacity, recolored or through the stencil keeps NEMA_BL_SIMPLE, right on an opaque destination
+     *only. In a premultiplied layer the software renderer draws the ones with an opacity or recolored (see
+     *nema_gfx_evaluate). Through the stencil this holds for an image with only alpha too; otherwise it takes its
+     *color, premultiplied, from the texture mapping. It holds for the normal blending and for the fallback of the
+     *unsupported blend modes, which both premultiply*/
+    bool simple = !premultiplied && blending_mode == (NEMA_BL_SRC_OVER | NEMA_BLOP_SRC_PREMULT) &&
+                  (stencil || (!alpha_only && (recolor || dsc->opa < 255)));
     if(premultiplied) {
-        if(blending_mode == NEMA_BL_SIMPLE) blending_mode = NEMA_BL_SRC_OVER;
-        else blending_mode &= ~NEMA_BLOP_SRC_PREMULT;
+        blending_mode &= ~NEMA_BLOP_SRC_PREMULT;
+    }
+    else if(simple) {
+        blending_mode = NEMA_BL_SIMPLE;
     }
 
     uint32_t src_nema_cf = lv_nemagfx_cf_to_nema(src_cf);
@@ -124,14 +142,14 @@ static void _draw_nema_gfx_img(lv_draw_task_t * t, const lv_draw_image_dsc_t * d
         blending_mode |= NEMA_BLOP_LUT;
     }
 
-    bool alpha_only = src_cf == LV_COLOR_FORMAT_A1 || src_cf == LV_COLOR_FORMAT_A2 ||
-                      src_cf == LV_COLOR_FORMAT_A4 || src_cf == LV_COLOR_FORMAT_A8;
     if(alpha_only) {
         /*An image with only alpha is drawn in its recolor, as the software renderer does. Its texels take the color
          *of the texture mapping, which the labels leave at the color of the last one drawn: without a recolor the
-         *image would take that color, and NEMA_BLOP_RECOLOR would mix it in whenever the recolor is not opaque*/
-        lv_color32_t col32 = lv_color_to_32(dsc->recolor, LV_OPA_COVER);
-        nema_set_tex_color(nema_rgba(col32.red, col32.green, col32.blue, 0xffU));
+         *image would take that color, and NEMA_BLOP_RECOLOR would mix it in whenever the recolor is not opaque.
+         *The color is multiplied by the opacity here: NEMA_BLOP_SRC_PREMULT premultiplies by the alpha of the texel
+         *only, before NEMA_BLOP_MODULATE_A scales it. With NEMA_BL_SIMPLE the opacity scales the alpha only*/
+        lv_color_t color = simple ? dsc->recolor : lv_color_mix(dsc->recolor, lv_color_black(), dsc->opa);
+        nema_set_tex_color(nema_rgba(color.red, color.green, color.blue, 0xffU));
     }
     /*Guard for previous NemaGFX Version*/
 #ifdef NEMA_BLOP_RECOLOR
@@ -152,26 +170,24 @@ static void _draw_nema_gfx_img(lv_draw_task_t * t, const lv_draw_image_dsc_t * d
         if(premultiplied) blending_mode |= NEMA_BLOP_MODULATE_RGB;
     }
 
-    if(!has_transform && masked && !recolor) {
-        if(dsc->bitmap_mask_src->header.cf == LV_COLOR_FORMAT_A8 || dsc->bitmap_mask_src->header.cf == LV_COLOR_FORMAT_L8) {
-            blending_mode |= NEMA_BLOP_STENCIL_TXTY;
-            const lv_image_dsc_t * mask = dsc->bitmap_mask_src;
-            const uint8_t * mask_buf = mask->data;
+    if(stencil) {
+        blending_mode |= NEMA_BLOP_STENCIL_TXTY;
+        const lv_image_dsc_t * mask = dsc->bitmap_mask_src;
+        const uint8_t * mask_buf = mask->data;
 
-            const lv_area_t * image_area;
-            lv_area_t mask_area;
-            if(lv_area_get_width(&dsc->image_area) < 0) image_area = img_coords;
-            else image_area = &dsc->image_area;
+        const lv_area_t * image_area;
+        lv_area_t mask_area;
+        if(lv_area_get_width(&dsc->image_area) < 0) image_area = img_coords;
+        else image_area = &dsc->image_area;
 
-            lv_area_set(&mask_area, 0, 0, dsc->bitmap_mask_src->header.w - 1, dsc->bitmap_mask_src->header.h - 1);
-            lv_area_align(image_area, &mask_area, LV_ALIGN_CENTER, 0, 0);
+        lv_area_set(&mask_area, 0, 0, dsc->bitmap_mask_src->header.w - 1, dsc->bitmap_mask_src->header.h - 1);
+        lv_area_align(image_area, &mask_area, LV_ALIGN_CENTER, 0, 0);
 
-            mask_buf += dsc->bitmap_mask_src->header.w * (img_coords->y1 - mask_area.y1) + (img_coords->x1 - mask_area.x1);
+        mask_buf += dsc->bitmap_mask_src->header.w * (img_coords->y1 - mask_area.y1) + (img_coords->x1 - mask_area.x1);
 
-            nema_bind_tex(NEMA_TEX3, (uintptr_t)NEMA_VIRT2PHYS(mask_buf), mask->header.w, mask->header.h,
-                          lv_nemagfx_mask_cf_to_nema(mask->header.cf),
-                          mask->header.stride, NEMA_FILTER_BL);
-        }
+        nema_bind_tex(NEMA_TEX3, (uintptr_t)NEMA_VIRT2PHYS(mask_buf), mask->header.w, mask->header.h,
+                      lv_nemagfx_mask_cf_to_nema(mask->header.cf),
+                      mask->header.stride, NEMA_FILTER_BL);
     }
 
     nema_set_blend_blit(blending_mode);

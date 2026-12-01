@@ -93,6 +93,15 @@ static void _draw_nema_gfx_img(lv_draw_task_t * t, const lv_draw_image_dsc_t * d
 
     lv_color_format_t src_cf = header->cf;
 
+    /*A premultiplied source, such as a layer, already carries its alpha in the color: it is not premultiplied
+     *again, SIMPLE (normal blending and the fallback of the unsupported blend modes) becomes SRC_OVER, and an
+     *opacity scales its color as well as its alpha*/
+    bool premultiplied = src_cf == LV_COLOR_FORMAT_ARGB8888_PREMULTIPLIED;
+    if(premultiplied) {
+        if(blending_mode == NEMA_BL_SIMPLE) blending_mode = NEMA_BL_SRC_OVER;
+        else blending_mode &= ~NEMA_BLOP_SRC_PREMULT;
+    }
+
     uint32_t src_nema_cf = lv_nemagfx_cf_to_nema(src_cf);
     /* the stride should be computed internally for NEMA_TSC images and images missing a stride value */
     int32_t src_stride = (src_cf >= LV_COLOR_FORMAT_NEMA_TSC_START && src_cf <= LV_COLOR_FORMAT_NEMA_TSC_END)
@@ -137,7 +146,9 @@ static void _draw_nema_gfx_img(lv_draw_task_t * t, const lv_draw_image_dsc_t * d
         uint32_t rgba = ((uint32_t)dsc->opa << 24U) | ((uint32_t)dsc->opa << 16U) | ((uint32_t)dsc->opa << 8U) | ((
                                                                                                                       uint32_t)dsc->opa);
         nema_set_const_color(rgba);
+        /*A premultiplied source needs its color modulated too*/
         blending_mode |= NEMA_BLOP_MODULATE_A;
+        if(premultiplied) blending_mode |= NEMA_BLOP_MODULATE_RGB;
     }
 
     if(!has_transform && masked && !recolor) {
